@@ -47,7 +47,7 @@ class Config:
 
         self.epochs = 1
         self.log_interval = 10  # Log training status every N batches.
-        self.batch_size = 50  # Batch size per GPU.
+        self.batch_size = 500  # Batch size per GPU.
 
         # Number of samples to draw for one "epoch" of training/validation.
         # This is useful for large datasets where a true epoch is too long.
@@ -102,7 +102,7 @@ class Config:
         self.pretrained_predictor_path = "NeoQuasar/Kronos-base"
 
         # Transformer Engine Integration
-        self.use_transformer_engine = True  # Set to True to enable TE layers
+        self.use_transformer_engine = False  # Set to True to enable TE layers
 
         # Mixed Precision Training
         # Options: "no", "fp16", "bf16"
@@ -115,6 +115,9 @@ class Config:
         self.profiler_warmup = 1
         self.profiler_active = 3
         self.profiler_repeat = 1
+
+        # CUDA Graph Optimization
+        self.enable_cuda_graph = False # Set to True to enable
 
         # Paths to the fine-tuned models, derived from the save_path.
         # These will be generated automatically during training.
