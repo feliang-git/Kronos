@@ -8,6 +8,8 @@ import torch
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.cuda.amp import autocast, GradScaler
+from torch.profiler import profile, record_function, ProfilerActivity, schedule, tensorboard_trace_handler
 
 import comet_ml
 
@@ -80,9 +82,31 @@ def train_model(model, tokenizer, device, config, save_dir, logger, rank, world_
         pct_start=0.03, div_factor=10
     )
 
+    # Initialize GradScaler for mixed precision (FP16 only)
+    scaler = GradScaler(enabled=(config.get('mixed_precision') == 'fp16'))
+
     best_val_loss = float('inf')
     dt_result = {}
     batch_idx_global = 0
+
+    # Setup Profiler
+    prof = None
+    if config.get('enable_profiling', False) and rank == 0:
+        print(f"[Rank {rank}] Profiling enabled. Traces will be saved to {config.get('profiler_log_dir')}")
+        prof = profile(
+            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+            schedule=schedule(
+                wait=config.get('profiler_wait', 1),
+                warmup=config.get('profiler_warmup', 1),
+                active=config.get('profiler_active', 3),
+                repeat=config.get('profiler_repeat', 1),
+            ),
+            on_trace_ready=tensorboard_trace_handler(config.get('profiler_log_dir', os.path.join(save_dir, 'profiler_logs'))),
+            record_shapes=True,
+            with_stack=True,
+            profile_memory=True
+        )
+        prof.start()
 
     for epoch_idx in range(config['epochs']):
         epoch_start_time = time.time()
@@ -104,15 +128,34 @@ def train_model(model, tokenizer, device, config, save_dir, logger, rank, world_
             token_in = [token_seq_0[:, :-1], token_seq_1[:, :-1]]
             token_out = [token_seq_0[:, 1:], token_seq_1[:, 1:]]
 
+            # Determine precision dtype
+            mp_dtype = torch.float32
+            if config.get('mixed_precision') == 'bf16':
+                mp_dtype = torch.bfloat16
+            elif config.get('mixed_precision') == 'fp16':
+                mp_dtype = torch.float16
+            
+            enable_autocast = config.get('mixed_precision') in ['bf16', 'fp16']
+
             # Forward pass and loss calculation
-            logits = model(token_in[0], token_in[1], batch_x_stamp[:, :-1, :])
-            loss, s1_loss, s2_loss = model.module.head.compute_loss(logits[0], logits[1], token_out[0], token_out[1])
+            with autocast(dtype=mp_dtype, enabled=enable_autocast):
+                logits = model(token_in[0], token_in[1], batch_x_stamp[:, :-1, :])
+                loss, s1_loss, s2_loss = model.module.head.compute_loss(logits[0], logits[1], token_out[0], token_out[1])
 
             # Backward pass and optimization
             optimizer.zero_grad()
-            loss.backward()
+            
+            # Use scaler for backward (handles unscaling if needed)
+            scaler.scale(loss).backward()
+            
+            # Unscale before clipping
+            scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=3.0)
-            optimizer.step()
+            
+            # Step
+            scaler.step(optimizer)
+            scaler.update()
+            
             scheduler.step()
 
             # Logging (Master Process Only)
@@ -130,6 +173,9 @@ def train_model(model, tokenizer, device, config, save_dir, logger, rank, world_
                 logger.log_metric('predictor_learning_rate', lr, step=batch_idx_global)
 
             batch_idx_global += 1
+
+            if prof:
+                prof.step()
 
         # --- Validation Loop ---
         model.eval()
@@ -176,6 +222,10 @@ def train_model(model, tokenizer, device, config, save_dir, logger, rank, world_
         dist.barrier()
 
     dt_result['best_val_loss'] = best_val_loss
+    
+    if prof:
+        prof.stop()
+        
     return dt_result
 
 
@@ -213,7 +263,10 @@ def main(config: dict):
     tokenizer = KronosTokenizer.from_pretrained(config['finetuned_tokenizer_path'])
     tokenizer.eval().to(device)
 
-    model = Kronos.from_pretrained(config['pretrained_predictor_path'])
+    model = Kronos.from_pretrained(
+        config['pretrained_predictor_path'],
+        use_te=config.get('use_transformer_engine', False)
+    )
     model.to(device)
     model = DDP(model, device_ids=[local_rank], find_unused_parameters=False)
 

@@ -6,6 +6,14 @@ import torch.nn as nn
 from torch.autograd import Function
 import torch.nn.functional as F
 
+# Try importing Transformer Engine
+try:
+    import transformer_engine.pytorch as te
+    HAS_TE = True
+except ImportError:
+    HAS_TE = False
+    print("Transformer Engine not found. Using standard PyTorch layers.")
+
 
 class DifferentiableEntropyFunction(Function):
     @staticmethod
@@ -255,26 +263,35 @@ class BSQuantizer(nn.Module):
 
 
 class RMSNorm(torch.nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-5):
+    def __init__(self, dim: int, eps: float = 1e-5, use_te: bool = False):
         super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
+        self.use_te = use_te and HAS_TE
+        if self.use_te:
+            self.norm = te.RMSNorm(dim, eps=eps)
+        else:
+            self.eps = eps
+            self.weight = nn.Parameter(torch.ones(dim))
 
     def _norm(self, x):
         return x * torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + self.eps)
 
     def forward(self, x):
+        if self.use_te:
+            return self.norm(x)
         output = self._norm(x.float()).type_as(x)
         return output * self.weight
 
 
 class FeedForward(nn.Module):
-    def __init__(self, d_model, ff_dim, ffn_dropout_p=0.0):
+    def __init__(self, d_model, ff_dim, ffn_dropout_p=0.0, use_te: bool = False):
         super().__init__()
+        
+        # Select Linear layer type
+        Linear = te.Linear if (use_te and HAS_TE) else nn.Linear
 
-        self.w1 = nn.Linear(d_model, ff_dim, bias=False)
-        self.w3 = nn.Linear(d_model, ff_dim, bias=False)
-        self.w2 = nn.Linear(ff_dim, d_model, bias=False)
+        self.w1 = Linear(d_model, ff_dim, bias=False)
+        self.w3 = Linear(d_model, ff_dim, bias=False)
+        self.w2 = Linear(ff_dim, d_model, bias=False)
         self.ffn_dropout = nn.Dropout(ffn_dropout_p)
 
     def forward(self, x):
@@ -313,16 +330,18 @@ class RotaryPositionalEmbedding(nn.Module):
 
 
 class MultiHeadAttentionWithRoPE(nn.Module):
-    def __init__(self, d_model, n_heads, attn_dropout_p=0.0, resid_dropout_p=0.0):
+    def __init__(self, d_model, n_heads, attn_dropout_p=0.0, resid_dropout_p=0.0, use_te: bool = False):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
 
-        self.q_proj = nn.Linear(d_model, d_model)
-        self.k_proj = nn.Linear(d_model, d_model)
-        self.v_proj = nn.Linear(d_model, d_model)
-        self.out_proj = nn.Linear(d_model, d_model)
+        Linear = te.Linear if (use_te and HAS_TE) else nn.Linear
+
+        self.q_proj = Linear(d_model, d_model)
+        self.k_proj = Linear(d_model, d_model)
+        self.v_proj = Linear(d_model, d_model)
+        self.out_proj = Linear(d_model, d_model)
         self.rotary = RotaryPositionalEmbedding(self.head_dim)
         self.attn_dropout_p = attn_dropout_p
         self.resid_dropout = nn.Dropout(resid_dropout_p)
@@ -354,16 +373,18 @@ class MultiHeadAttentionWithRoPE(nn.Module):
 
 
 class MultiHeadCrossAttentionWithRoPE(nn.Module):
-    def __init__(self, d_model, n_heads, attn_dropout_p=0.0, resid_dropout=0.0):
+    def __init__(self, d_model, n_heads, attn_dropout_p=0.0, resid_dropout=0.0, use_te: bool = False):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
 
-        self.q_proj = nn.Linear(d_model, d_model)
-        self.k_proj = nn.Linear(d_model, d_model)
-        self.v_proj = nn.Linear(d_model, d_model)
-        self.out_proj = nn.Linear(d_model, d_model)
+        Linear = te.Linear if (use_te and HAS_TE) else nn.Linear
+
+        self.q_proj = Linear(d_model, d_model)
+        self.k_proj = Linear(d_model, d_model)
+        self.v_proj = Linear(d_model, d_model)
+        self.out_proj = Linear(d_model, d_model)
         self.rotary = RotaryPositionalEmbedding(self.head_dim)
         self.attn_dropout_p = attn_dropout_p
         self.resid_dropout = nn.Dropout(resid_dropout)
@@ -444,10 +465,10 @@ class HierarchicalEmbedding(nn.Module):
 
 
 class DependencyAwareLayer(nn.Module):
-    def __init__(self, d_model, n_heads=4, attn_dropout_p=0.0, resid_dropout=0.0):
+    def __init__(self, d_model, n_heads=4, attn_dropout_p=0.0, resid_dropout=0.0, use_te: bool = False):
         super().__init__()
-        self.cross_attn = MultiHeadCrossAttentionWithRoPE(d_model, n_heads, attn_dropout_p, resid_dropout)
-        self.norm = RMSNorm(d_model)
+        self.cross_attn = MultiHeadCrossAttentionWithRoPE(d_model, n_heads, attn_dropout_p, resid_dropout, use_te=use_te)
+        self.norm = RMSNorm(d_model, use_te=use_te)
 
     def forward(self, hidden_states, sibling_embed, key_padding_mask=None):
         """hidden_states: [batch, seq_len, d_model]
@@ -463,12 +484,12 @@ class DependencyAwareLayer(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, d_model, n_heads, ff_dim=1024, ffn_dropout_p=0.0, attn_dropout_p=0.0, resid_dropout_p=0.0):
+    def __init__(self, d_model, n_heads, ff_dim=1024, ffn_dropout_p=0.0, attn_dropout_p=0.0, resid_dropout_p=0.0, use_te: bool = False):
         super().__init__()
-        self.norm1 = RMSNorm(d_model)
-        self.self_attn = MultiHeadAttentionWithRoPE(d_model, n_heads, attn_dropout_p, resid_dropout_p)
-        self.norm2 = RMSNorm(d_model)
-        self.ffn = FeedForward(d_model, ff_dim, ffn_dropout_p)
+        self.norm1 = RMSNorm(d_model, use_te=use_te)
+        self.self_attn = MultiHeadAttentionWithRoPE(d_model, n_heads, attn_dropout_p, resid_dropout_p, use_te=use_te)
+        self.norm2 = RMSNorm(d_model, use_te=use_te)
+        self.ffn = FeedForward(d_model, ff_dim, ffn_dropout_p, use_te=use_te)
 
     def forward(self, x, key_padding_mask=None):
         residual = x
@@ -560,11 +581,3 @@ class TemporalEmbedding(nn.Module):
         month_x = self.month_embed(x[:, :, 4])
 
         return hour_x + weekday_x + day_x + month_x + minute_x
-
-
-
-
-
-
-
-
