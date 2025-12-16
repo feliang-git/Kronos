@@ -108,18 +108,6 @@ def train_model(model, tokenizer, device, config, save_dir, logger, rank, world_
         )
         prof.start()
 
-    # --- CUDA Graph Setup ---
-    use_cuda_graph = config.get('enable_cuda_graph', False)
-    g = None
-    static_batch_x = None
-    static_batch_x_stamp = None
-    static_token_in = None
-    static_token_out = None
-    static_logits = None
-    static_loss = None
-    static_s1_loss = None
-    static_s2_loss = None
-
     for epoch_idx in range(config['epochs']):
         epoch_start_time = time.time()
         model.train()
@@ -277,7 +265,8 @@ def main(config: dict):
 
     model = Kronos.from_pretrained(
         config['pretrained_predictor_path'],
-        use_te=config.get('use_transformer_engine', False)
+        use_te=config.get('use_transformer_engine', False),
+        use_nvtx=config.get('use_nvtx', False)
     )
     model.to(device)
     model = DDP(model, device_ids=[local_rank], find_unused_parameters=False)
