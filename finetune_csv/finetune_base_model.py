@@ -45,56 +45,136 @@ class CustomKlineDataset(Dataset):
         self._load_and_preprocess_data()
         self._split_data_by_time()
         
-        self.n_samples = len(self.data) - self.window + 1
+        # self.n_samples is calculated in _split_data_by_time
             
-        print(f"[{data_type.upper()}] Data length: {len(self.data)}, Available samples: {self.n_samples}")
+        print(f"[{data_type.upper()}] Available samples: {self.n_samples}")
     
     def _load_and_preprocess_data(self):
-        df = pd.read_csv(self.data_path)
+        # Support loading multiple CSV files if data_path is a directory
+        self.all_data = []
+        self.sample_indices = []  # List of (file_idx, start_row_idx)
+
+        if os.path.isdir(self.data_path):
+            files = sorted([os.path.join(self.data_path, f) for f in os.listdir(self.data_path) if f.endswith('.csv')])
+            if not files:
+                raise ValueError(f"No CSV files found in directory: {self.data_path}")
+            print(f"Found {len(files)} CSV files in {self.data_path}")
+        else:
+            files = [self.data_path]
+
+        total_records = 0
         
-        df['timestamps'] = pd.to_datetime(df['timestamps'])
-        df = df.sort_values('timestamps').reset_index(drop=True)
+        for file_idx, file_path in enumerate(files):
+            try:
+                df = pd.read_csv(file_path)
+            except Exception as e:
+                print(f"Error reading {file_path}: {e}")
+                continue
+
+            # Standardize column names if needed or check required columns
+            # Here assuming standard columns exist or are handled
+            
+            if 'timestamps' not in df.columns:
+                 # Try to find a time column or error out
+                 print(f"Warning: 'timestamps' column not found in {file_path}, skipping.")
+                 continue
+
+            df['timestamps'] = pd.to_datetime(df['timestamps'])
+            df = df.sort_values('timestamps').reset_index(drop=True)
+            
+            # Extract time features
+            df['minute'] = df['timestamps'].dt.minute
+            df['hour'] = df['timestamps'].dt.hour
+            df['weekday'] = df['timestamps'].dt.weekday
+            df['day'] = df['timestamps'].dt.day
+            df['month'] = df['timestamps'].dt.month
+            
+            # Select features
+            # Ensure all required columns exist
+            missing_cols = [c for c in self.feature_list if c not in df.columns]
+            if missing_cols:
+                print(f"Warning: Missing columns {missing_cols} in {file_path}, skipping.")
+                continue
+
+            data_slice = df[self.feature_list + self.time_feature_list].copy()
+            
+            if data_slice.isnull().any().any():
+                data_slice = data_slice.fillna(method='ffill').fillna(0.0)
+            
+            self.all_data.append({
+                'data': data_slice,
+                'timestamps': df['timestamps'],
+                'length': len(data_slice)
+            })
+            
+            total_records += len(data_slice)
         
-        self.timestamps = df['timestamps'].copy()
-        
-        df['minute'] = df['timestamps'].dt.minute
-        df['hour'] = df['timestamps'].dt.hour
-        df['weekday'] = df['timestamps'].dt.weekday
-        df['day'] = df['timestamps'].dt.day
-        df['month'] = df['timestamps'].dt.month
-        
-        self.data = df[self.feature_list + self.time_feature_list].copy()
-        
-        if self.data.isnull().any().any():
-            print("Warning: Missing values found in data, performing forward fill")
-            self.data = self.data.fillna(method='ffill')
-        
-        print(f"Original data time range: {self.timestamps.min()} to {self.timestamps.max()}")
-        print(f"Original data total length: {len(df)} records")
-    
+        if not self.all_data:
+             raise ValueError("No valid data loaded from the provided path(s).")
+
+        print(f"Total loaded records across {len(self.all_data)} files: {total_records}")
+
     def _split_data_by_time(self):
-        total_length = len(self.data)
+        # We process the split for EACH file independently to preserve time ordering within each stock
+        # Then we aggregate the valid indices
         
-        train_end = int(total_length * self.train_ratio)
-        val_end = int(total_length * (self.train_ratio + self.val_ratio))
+        self.sample_indices = [] # Reset indices
         
-        if self.data_type == 'train':
-            self.data = self.data.iloc[:train_end].copy()
-            self.timestamps = self.timestamps.iloc[:train_end].copy()
-            print(f"[{self.data_type.upper()}] Training set: first {train_end} time points ({self.train_ratio})")
-            print(f"[{self.data_type.upper()}] Training set time range: {self.timestamps.min()} to {self.timestamps.max()}")
-        elif self.data_type == 'val':
-            self.data = self.data.iloc[train_end:val_end].copy()
-            self.timestamps = self.timestamps.iloc[train_end:val_end].copy()
-            print(f"[{self.data_type.upper()}] Validation set: time points {train_end+1} to {val_end} ({self.val_ratio})")
-            print(f"[{self.data_type.upper()}] Validation set time range: {self.timestamps.min()} to {self.timestamps.max()}")
-        elif self.data_type == 'test':
-            self.data = self.data.iloc[val_end:].copy()
-            self.timestamps = self.timestamps.iloc[val_end:].copy()
-            print(f"[{self.data_type.upper()}] Test set: after time point {val_end+1}")
-            print(f"[{self.data_type.upper()}] Test set time range: {self.timestamps.min()} to {self.timestamps.max()}")
-        
-        print(f"[{self.data_type.upper()}] Data length after split: {len(self.data)} records")
+        total_train_samples = 0
+        total_val_samples = 0
+        total_test_samples = 0
+
+        print(f"[{self.data_type.upper()}] Processing data splits...")
+
+        for file_idx, item in enumerate(self.all_data):
+            df = item['data']
+            timestamps = item['timestamps']
+            total_length = len(df)
+            
+            train_end = int(total_length * self.train_ratio)
+            val_end = int(total_length * (self.train_ratio + self.val_ratio))
+            
+            # Determine start and end index for this file based on data_type
+            if self.data_type == 'train':
+                start_row = 0
+                end_row = train_end
+            elif self.data_type == 'val':
+                start_row = train_end
+                end_row = val_end
+            elif self.data_type == 'test':
+                start_row = val_end
+                end_row = total_length
+            else:
+                raise ValueError(f"Unknown data_type: {self.data_type}")
+            
+            # Calculate valid window starts within this range
+            # We need a sequence of length self.window
+            # So the last valid start index is end_row - self.window
+            # The start index must be >= start_row
+            
+            # Logic:
+            # We want window [i : i + window]
+            # Constraints:
+            # 1. i >= start_row
+            # 2. i + window <= end_row (Strict splitting) OR i + window <= total_length (Loose splitting)
+            # Usually strict splitting is better to avoid leakage between sets, but for time series 
+            # sometimes we allow the window to look into the next segment slightly if just predicting.
+            # Here we enforce strict boundaries for simplicity and correctness.
+            
+            segment_len = end_row - start_row
+            if segment_len < self.window:
+                continue # Not enough data in this segment for a single window
+
+            # Valid start indices relative to the dataframe (0 to total_length)
+            # The last sample starts at end_row - self.window
+            # The first sample starts at start_row
+            
+            # Correct range of starting indices:
+            for i in range(start_row, end_row - self.window + 1):
+                self.sample_indices.append((file_idx, i))
+
+        self.n_samples = len(self.sample_indices)
+        print(f"[{self.data_type.upper()}] Total available samples: {self.n_samples}")
     
     def set_epoch_seed(self, epoch):
         epoch_seed = self.seed + epoch
@@ -105,19 +185,30 @@ class CustomKlineDataset(Dataset):
         return self.n_samples
     
     def __getitem__(self, idx):
-        max_start = len(self.data) - self.window
-        if max_start <= 0:
-            raise ValueError("Data length insufficient to create samples")
+        if idx >= self.n_samples:
+             raise IndexError(f"Index {idx} out of bounds for dataset with size {self.n_samples}")
+
+        # Map global index to specific file and row
+        # Shuffle logic for training is handled by random access if sampler shuffles indices
+        # But here we have a deterministic mapping list.
         
+        # If we want deterministic epoch-based shuffling for training similar to original code:
         if self.data_type == 'train':
-            epoch = getattr(self, 'current_epoch', 0)
-            start_idx = (idx * 9973 + (epoch + 1) * 104729) % (max_start + 1)
+             # Use the same pseudo-random shuffling logic as before but mapped to our indices list
+             epoch = getattr(self, 'current_epoch', 0)
+             # Simple Linear Congruential Generator step for index permutation
+             shuffled_idx = (idx * 9973 + (epoch + 1) * 104729) % self.n_samples
+             idx_to_use = shuffled_idx
         else:
-            start_idx = idx % (max_start + 1)
+             idx_to_use = idx
+        
+        file_idx, start_idx = self.sample_indices[idx_to_use]
+        
+        # Retrieve data from the correct dataframe
+        data_source = self.all_data[file_idx]['data']
         
         end_idx = start_idx + self.window
-        
-        window_data = self.data.iloc[start_idx:end_idx]
+        window_data = data_source.iloc[start_idx:end_idx]
         
         x = window_data[self.feature_list].values.astype(np.float32)
         x_stamp = window_data[self.time_feature_list].values.astype(np.float32)
