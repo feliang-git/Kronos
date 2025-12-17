@@ -263,11 +263,37 @@ def main(config: dict):
     tokenizer = KronosTokenizer.from_pretrained(config['finetuned_tokenizer_path'])
     tokenizer.eval().to(device)
 
-    model = Kronos.from_pretrained(
-        config['pretrained_predictor_path'],
-        use_te=config.get('use_transformer_engine', False),
-        use_nvtx=config.get('use_nvtx', False)
-    )
+    if config.get('pre_trained_predictor', True):
+        model = Kronos.from_pretrained(
+            config['pretrained_predictor_path'],
+            use_te=config.get('use_transformer_engine', False),
+            use_nvtx=config.get('use_nvtx', False)
+        )
+    else:
+        print("Training Predictor from scratch...")
+        import json
+        cfg_path = os.path.join(config.get('model_arch_path_predictor', ''), 'config.json')
+        if not os.path.exists(cfg_path):
+             raise FileNotFoundError(f"Config file not found at {cfg_path}")
+        with open(cfg_path, 'r') as f:
+            arch = json.load(f)
+            
+        model = Kronos(
+            s1_bits=arch.get('s1_bits', 10),
+            s2_bits=arch.get('s2_bits', 10),
+            n_layers=arch.get('n_layers', 12),
+            d_model=arch.get('d_model', 832),
+            n_heads=arch.get('n_heads', 16),
+            ff_dim=arch.get('ff_dim', 2048),
+            ffn_dropout_p=arch.get('ffn_dropout_p', 0.2),
+            attn_dropout_p=arch.get('attn_dropout_p', 0.0),
+            resid_dropout_p=arch.get('resid_dropout_p', 0.2),
+            token_dropout_p=arch.get('token_dropout_p', 0.0),
+            learn_te=arch.get('learn_te', True),
+            use_te=config.get('use_transformer_engine', False),
+            use_nvtx=config.get('use_nvtx', False)
+        )
+
     model.to(device)
     model = DDP(model, device_ids=[local_rank], find_unused_parameters=False)
 

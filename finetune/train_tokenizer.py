@@ -248,7 +248,39 @@ def main(config: dict):
     dist.barrier()  # Ensure save directory is created before proceeding
 
     # Model Initialization
-    model = KronosTokenizer.from_pretrained(config['pretrained_tokenizer_path'])
+    if config.get('pre_trained_tokenizer', True):
+        model = KronosTokenizer.from_pretrained(config['pretrained_tokenizer_path'])
+    else:
+        print("Training Tokenizer from scratch...")
+        import json
+        cfg_path = os.path.join(config.get('model_arch_path_tokenizer', ''), 'config.json')
+        if not os.path.exists(cfg_path):
+             raise FileNotFoundError(f"Config file not found at {cfg_path}")
+        with open(cfg_path, 'r') as f:
+            arch = json.load(f)
+        
+        # Ensure d_in matches feature list length if training from scratch
+        feature_count = len(config.get('feature_list', ['open', 'high', 'low', 'close', 'vol', 'amt']))
+        
+        model = KronosTokenizer(
+            d_in=arch.get('d_in', feature_count),
+            d_model=arch.get('d_model', 256),
+            n_heads=arch.get('n_heads', 4),
+            ff_dim=arch.get('ff_dim', 512),
+            n_enc_layers=arch.get('n_enc_layers', 4),
+            n_dec_layers=arch.get('n_dec_layers', 4),
+            ffn_dropout_p=arch.get('ffn_dropout_p', 0.0),
+            attn_dropout_p=arch.get('attn_dropout_p', 0.0),
+            resid_dropout_p=arch.get('resid_dropout_p', 0.0),
+            s1_bits=arch.get('s1_bits', 10),
+            s2_bits=arch.get('s2_bits', 10),
+            beta=arch.get('beta', 0.05),
+            gamma0=arch.get('gamma0', 1.0),
+            gamma=arch.get('gamma', 1.1),
+            zeta=arch.get('zeta', 0.05),
+            group_size=arch.get('group_size', 4)
+        )
+
     model.to(device)
     model = DDP(model, device_ids=[local_rank], find_unused_parameters=False)
 
