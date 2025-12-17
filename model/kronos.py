@@ -193,9 +193,11 @@ class Kronos(nn.Module, PyTorchModelHubMixin):
         resid_dropout_p (float): Dropout probability for residual connections.
         token_dropout_p (float): Dropout probability for token embeddings.
         learn_te (bool): Whether to use learnable temporal embeddings.
+        use_te (bool): Whether to use Transformer Engine layers.
+        use_nvtx (bool): Whether to enable NVTX profiling labels for attention modules.
     """
 
-    def __init__(self, s1_bits, s2_bits, n_layers, d_model, n_heads, ff_dim, ffn_dropout_p, attn_dropout_p, resid_dropout_p, token_dropout_p, learn_te, use_te: bool = False):
+    def __init__(self, s1_bits, s2_bits, n_layers, d_model, n_heads, ff_dim, ffn_dropout_p, attn_dropout_p, resid_dropout_p, token_dropout_p, learn_te, use_te: bool = False, use_nvtx: bool = False):
         super().__init__()
         self.s1_bits = s1_bits
         self.s2_bits = s2_bits
@@ -204,6 +206,7 @@ class Kronos(nn.Module, PyTorchModelHubMixin):
         self.n_heads = n_heads
         self.learn_te = learn_te
         self.use_te = use_te
+        self.use_nvtx = use_nvtx
         self.ff_dim = ff_dim
         self.ffn_dropout_p = ffn_dropout_p
         self.attn_dropout_p = attn_dropout_p
@@ -215,11 +218,11 @@ class Kronos(nn.Module, PyTorchModelHubMixin):
         self.embedding = HierarchicalEmbedding(self.s1_bits, self.s2_bits, self.d_model)
         self.time_emb = TemporalEmbedding(self.d_model, self.learn_te)
         self.transformer = nn.ModuleList([
-            TransformerBlock(self.d_model, self.n_heads, self.ff_dim, self.ffn_dropout_p, self.attn_dropout_p, self.resid_dropout_p, use_te=self.use_te)
-            for _ in range(self.n_layers)
+            TransformerBlock(self.d_model, self.n_heads, self.ff_dim, self.ffn_dropout_p, self.attn_dropout_p, self.resid_dropout_p, use_te=self.use_te, layer_idx=i, use_nvtx=use_nvtx)
+            for i in range(self.n_layers)
         ])
         self.norm = RMSNorm(self.d_model, use_te=self.use_te)
-        self.dep_layer = DependencyAwareLayer(self.d_model, use_te=self.use_te)
+        self.dep_layer = DependencyAwareLayer(self.d_model, use_te=self.use_te, use_nvtx=use_nvtx)
         self.head = DualHead(self.s1_bits, self.s2_bits, self.d_model)
         self.apply(self._init_weights)
 

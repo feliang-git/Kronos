@@ -14,6 +14,29 @@ except ImportError:
     HAS_TE = False
     print("Transformer Engine not found. Using standard PyTorch layers.")
 
+# NVTX for profiling
+import torch.cuda.nvtx as nvtx
+
+
+def register_nvtx_hooks(module, name):
+    """Register NVTX hooks for forward and backward profiling."""
+    def forward_pre_hook(mod, inp):
+        nvtx.range_push(f"{name}_Forward")
+    
+    def forward_post_hook(mod, inp, out):
+        nvtx.range_pop()
+    
+    def backward_pre_hook(mod, grad_out):
+        nvtx.range_push(f"{name}_Backward")
+    
+    def backward_post_hook(mod, grad_in, grad_out):
+        nvtx.range_pop()
+    
+    module.register_forward_pre_hook(forward_pre_hook)
+    module.register_forward_hook(forward_post_hook)
+    module.register_full_backward_pre_hook(backward_pre_hook)
+    module.register_full_backward_hook(backward_post_hook)
+
 
 class DifferentiableEntropyFunction(Function):
     @staticmethod
@@ -330,7 +353,7 @@ class RotaryPositionalEmbedding(nn.Module):
 
 
 class MultiHeadAttentionWithRoPE(nn.Module):
-    def __init__(self, d_model, n_heads, attn_dropout_p=0.0, resid_dropout_p=0.0, use_te: bool = False):
+    def __init__(self, d_model, n_heads, attn_dropout_p=0.0, resid_dropout_p=0.0, use_te: bool = False, layer_idx: int = 0, use_nvtx: bool = False):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
@@ -345,6 +368,9 @@ class MultiHeadAttentionWithRoPE(nn.Module):
         self.rotary = RotaryPositionalEmbedding(self.head_dim)
         self.attn_dropout_p = attn_dropout_p
         self.resid_dropout = nn.Dropout(resid_dropout_p)
+        
+        if use_nvtx:
+            register_nvtx_hooks(self, f"Attention_L{layer_idx}")
 
     def forward(self, x, key_padding_mask=None):
         batch_size, seq_len, _ = x.shape
@@ -373,7 +399,7 @@ class MultiHeadAttentionWithRoPE(nn.Module):
 
 
 class MultiHeadCrossAttentionWithRoPE(nn.Module):
-    def __init__(self, d_model, n_heads, attn_dropout_p=0.0, resid_dropout=0.0, use_te: bool = False):
+    def __init__(self, d_model, n_heads, attn_dropout_p=0.0, resid_dropout=0.0, use_te: bool = False, layer_idx: int = 0, use_nvtx: bool = False):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
@@ -388,6 +414,9 @@ class MultiHeadCrossAttentionWithRoPE(nn.Module):
         self.rotary = RotaryPositionalEmbedding(self.head_dim)
         self.attn_dropout_p = attn_dropout_p
         self.resid_dropout = nn.Dropout(resid_dropout)
+        
+        if use_nvtx:
+            register_nvtx_hooks(self, f"CrossAttn_L{layer_idx}")
 
     def forward(self, query, key, value, key_padding_mask=None):
         batch_size, q_len, _ = query.shape
@@ -465,9 +494,9 @@ class HierarchicalEmbedding(nn.Module):
 
 
 class DependencyAwareLayer(nn.Module):
-    def __init__(self, d_model, n_heads=4, attn_dropout_p=0.0, resid_dropout=0.0, use_te: bool = False):
+    def __init__(self, d_model, n_heads=4, attn_dropout_p=0.0, resid_dropout=0.0, use_te: bool = False, use_nvtx: bool = False):
         super().__init__()
-        self.cross_attn = MultiHeadCrossAttentionWithRoPE(d_model, n_heads, attn_dropout_p, resid_dropout, use_te=use_te)
+        self.cross_attn = MultiHeadCrossAttentionWithRoPE(d_model, n_heads, attn_dropout_p, resid_dropout, use_te=use_te, layer_idx=0, use_nvtx=use_nvtx)
         self.norm = RMSNorm(d_model, use_te=use_te)
 
     def forward(self, hidden_states, sibling_embed, key_padding_mask=None):
@@ -484,10 +513,10 @@ class DependencyAwareLayer(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, d_model, n_heads, ff_dim=1024, ffn_dropout_p=0.0, attn_dropout_p=0.0, resid_dropout_p=0.0, use_te: bool = False):
+    def __init__(self, d_model, n_heads, ff_dim=1024, ffn_dropout_p=0.0, attn_dropout_p=0.0, resid_dropout_p=0.0, use_te: bool = False, layer_idx: int = 0, use_nvtx: bool = False):
         super().__init__()
         self.norm1 = RMSNorm(d_model, use_te=use_te)
-        self.self_attn = MultiHeadAttentionWithRoPE(d_model, n_heads, attn_dropout_p, resid_dropout_p, use_te=use_te)
+        self.self_attn = MultiHeadAttentionWithRoPE(d_model, n_heads, attn_dropout_p, resid_dropout_p, use_te=use_te, layer_idx=layer_idx, use_nvtx=use_nvtx)
         self.norm2 = RMSNorm(d_model, use_te=use_te)
         self.ffn = FeedForward(d_model, ff_dim, ffn_dropout_p, use_te=use_te)
 
