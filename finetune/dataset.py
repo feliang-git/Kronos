@@ -130,6 +130,71 @@ class QlibDataset(Dataset):
         return x_tensor, x_stamp_tensor
 
 
+class QlibAutoFeatureDataset(QlibDataset):
+    """
+    A variant of QlibDataset that automatically detects all available features 
+    in the pickle files instead of reading them from config.feature_list.
+    """
+    def __init__(self, data_type: str = 'train'):
+        self.config = Config()
+        if data_type not in ['train', 'val']:
+            raise ValueError("data_type must be 'train' or 'val'")
+        self.data_type = data_type
+        
+        self.py_rng = random.Random(self.config.seed)
+
+        if data_type == 'train':
+            self.data_path = f"{self.config.dataset_path}/train_data.pkl"
+            self.n_samples = self.config.n_train_iter
+        else:
+            self.data_path = f"{self.config.dataset_path}/val_data.pkl"
+            self.n_samples = self.config.n_val_iter
+
+        with open(self.data_path, 'rb') as f:
+            self.data = pickle.load(f)
+
+        self.window = self.config.lookback_window + self.config.predict_window + 1
+        self.symbols = list(self.data.keys())
+        
+        if not self.symbols:
+             raise ValueError("Dataset is empty, cannot detect features.")
+             
+        first_df = self.data[self.symbols[0]]
+        # Define columns to exclude (non-features)
+        exclude_cols = ['datetime', 'instrument'] 
+        # Detect all other columns
+        self.feature_list = [c for c in first_df.columns if c not in exclude_cols]
+        print(f"[{data_type.upper()}] Automatically detected {len(self.feature_list)} features.")
+
+        self.time_feature_list = self.config.time_feature_list
+        self.indices = []
+        
+        print(f"[{data_type.upper()}] Pre-computing sample indices...")
+        for symbol in self.symbols:
+            df = self.data[symbol].reset_index()
+            # Ensure datetime exists
+            if 'datetime' not in df.columns and 'index' in df.columns:
+                 df['datetime'] = df['index']
+
+            series_len = len(df)
+            num_samples = series_len - self.window + 1
+
+            if num_samples > 0:
+                df['minute'] = df['datetime'].dt.minute
+                df['hour'] = df['datetime'].dt.hour
+                df['weekday'] = df['datetime'].dt.weekday
+                df['day'] = df['datetime'].dt.day
+                df['month'] = df['datetime'].dt.month
+                
+                self.data[symbol] = df[self.feature_list + self.time_feature_list]
+
+                for i in range(num_samples):
+                    self.indices.append((symbol, i))
+
+        self.n_samples = min(self.n_samples, len(self.indices))
+        print(f"[{data_type.upper()}] Found {len(self.indices)} possible samples. Using {self.n_samples} per epoch.")
+
+
 if __name__ == '__main__':
     # Example usage and verification.
     print("Creating training dataset instance...")

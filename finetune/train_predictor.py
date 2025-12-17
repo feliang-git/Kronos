@@ -16,7 +16,7 @@ import comet_ml
 # Ensure project root is in path
 sys.path.append('../')
 from config import Config
-from dataset import QlibDataset
+from dataset import QlibDataset, QlibAutoFeatureDataset
 from model.kronos import KronosTokenizer, Kronos
 # Import shared utilities
 from utils.training_utils import (
@@ -41,8 +41,11 @@ def create_dataloaders(config: dict, rank: int, world_size: int):
         tuple: (train_loader, val_loader, train_dataset, valid_dataset).
     """
     print(f"[Rank {rank}] Creating distributed dataloaders...")
-    train_dataset = QlibDataset('train')
-    valid_dataset = QlibDataset('val')
+    
+    # Use QlibAutoFeatureDataset
+    train_dataset = QlibAutoFeatureDataset('train')
+    valid_dataset = QlibAutoFeatureDataset('val')
+    
     print(f"[Rank {rank}] Train dataset size: {len(train_dataset)}, Validation dataset size: {len(valid_dataset)}")
 
     train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)

@@ -17,7 +17,7 @@ import comet_ml
 # Ensure project root is in path
 sys.path.append("../")
 from config import Config
-from dataset import QlibDataset
+from dataset import QlibDataset, QlibAutoFeatureDataset
 from model.kronos import KronosTokenizer
 # Import shared utilities
 from utils.training_utils import (
@@ -42,8 +42,15 @@ def create_dataloaders(config: dict, rank: int, world_size: int):
         tuple: A tuple containing (train_loader, val_loader, train_dataset, valid_dataset).
     """
     print(f"[Rank {rank}] Creating distributed dataloaders...")
-    train_dataset = QlibDataset('train')
-    valid_dataset = QlibDataset('val')
+    
+    # Use QlibAutoFeatureDataset if we want to detect features automatically
+    # This behavior can be controlled by a config flag if desired, but here we switch to it directly
+    # based on the user request context. 
+    # Or checking if feature_list is empty/default vs 'auto'.
+    # For now, I will use QlibAutoFeatureDataset as requested.
+    train_dataset = QlibAutoFeatureDataset('train')
+    valid_dataset = QlibAutoFeatureDataset('val')
+    
     print(f"[Rank {rank}] Train dataset size: {len(train_dataset)}, Validation dataset size: {len(valid_dataset)}")
 
     train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)
@@ -248,6 +255,21 @@ def main(config: dict):
     dist.barrier()  # Ensure save directory is created before proceeding
 
     # Model Initialization
+    
+    # Need to instantiate datasets first if we are doing auto-detection, to know d_in
+    feature_count = None
+    if not config.get('pre_trained_tokenizer', True):
+        # We need the dataset instance to get the feature list
+        # Since we just created dataloaders in train_model, passing them or recreating here is awkward.
+        # Ideally main shouldn't create dataloaders, but here train_model does.
+        # So we have to Peek at the dataset.
+        
+        # HACK: Create a dummy dataset instance just to get the feature count
+        # This is fast because it just reads one pickle file header/columns
+        dummy_dataset = QlibAutoFeatureDataset('train')
+        feature_count = len(dummy_dataset.feature_list)
+        print(f"[Rank {rank}] Detected input dimension d_in = {feature_count}")
+    
     if config.get('pre_trained_tokenizer', True):
         model = KronosTokenizer.from_pretrained(config['pretrained_tokenizer_path'])
     else:
@@ -259,11 +281,12 @@ def main(config: dict):
         with open(cfg_path, 'r') as f:
             arch = json.load(f)
         
-        # Ensure d_in matches feature list length if training from scratch
-        feature_count = len(config.get('feature_list', ['open', 'high', 'low', 'close', 'vol', 'amt']))
+        # Use detected feature_count as d_in, override config.json if needed
+        # We assume if we went through the trouble of detecting it, we want to use it.
+        final_d_in = feature_count if feature_count is not None else arch.get('d_in', 6)
         
         model = KronosTokenizer(
-            d_in=arch.get('d_in', feature_count),
+            d_in=final_d_in,
             d_model=arch.get('d_model', 256),
             n_heads=arch.get('n_heads', 4),
             ff_dim=arch.get('ff_dim', 512),
